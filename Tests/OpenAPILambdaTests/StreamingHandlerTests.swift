@@ -32,12 +32,14 @@ struct StreamingHandlerTests {
     /// separately from body chunks.
     final class SpyResponseStreamWriter: LambdaResponseStreamWriter, @unchecked Sendable {
         private(set) var statusBuffer: ByteBuffer?
+        private(set) var statusWriteCount = 0
         private(set) var bodyChunks: [ByteBuffer] = []
         private(set) var didFinish = false
 
         func write(_ buffer: ByteBuffer, hasCustomHeaders: Bool) async throws {
             if hasCustomHeaders {
                 self.statusBuffer = buffer
+                self.statusWriteCount += 1
             }
             else {
                 self.bodyChunks.append(buffer)
@@ -84,6 +86,30 @@ struct StreamingHandlerTests {
                     continuation.yield(ArraySlice(#"{"value":2}"#.utf8 + [0x0A]))
                     continuation.yield(ArraySlice(#"{"value":3}"#.utf8 + [0x0A]))
                     continuation.finish()
+                }
+                var headerFields = HTTPFields()
+                headerFields.append(HTTPField(name: .contentType, value: "application/jsonl"))
+                let response = HTTPResponse(status: .ok, headerFields: headerFields)
+                let body = HTTPBody(stream, length: .unknown, iterationBehavior: .single)
+                return (response, body)
+            }
+        }
+    }
+
+    struct BodyFailure: Error {}
+
+    /// Streaming service whose `/numbers/stream` route answers 200, emits `linesBeforeFailure`
+    /// JSONL lines, then throws from the body, after the status and headers have gone out.
+    struct FailingStreamService: OpenAPILambdaStreamingFunctionURL {
+        let linesBeforeFailure: Int
+
+        func register(transport: OpenAPILambdaTransport) throws {
+            try transport.router.add(method: .post, path: "/numbers/stream") { _, _, _ in
+                let stream = AsyncThrowingStream<ArraySlice<UInt8>, any Error> { continuation in
+                    for value in 0..<self.linesBeforeFailure {
+                        continuation.yield(ArraySlice(#"{"value":\#(value)}"#.utf8 + [0x0A]))
+                    }
+                    continuation.finish(throwing: BodyFailure())
                 }
                 var headerFields = HTTPFields()
                 headerFields.append(HTTPField(name: .contentType, value: "application/jsonl"))
@@ -180,6 +206,29 @@ struct StreamingHandlerTests {
         #expect(writer.statusAndHeaders?.statusCode == 404)
         #expect(writer.statusAndHeaders?.headers?["Content-Type"] == "text/plain; charset=utf-8")
         #expect(writer.bodyString.contains("/does-not-exist"))
+        #expect(writer.didFinish)
+    }
+
+    @Test(
+        "Body that throws after the head keeps the single 200 head and finishes the stream",
+        arguments: [
+            0,
+            2,
+        ]
+    )
+    func bodyFailureAfterHeadFinishesStream(linesBeforeFailure: Int) async throws {
+        let handler = try OpenAPILambdaStreamingHandler(
+            withService: FailingStreamService(linesBeforeFailure: linesBeforeFailure)
+        )
+        let writer = SpyResponseStreamWriter()
+        let event = ByteBuffer(string: Self.eventJSON(method: "POST", path: "/numbers/stream"))
+
+        try await handler.handle(event, responseWriter: writer, context: Self.makeContext())
+
+        #expect(writer.statusWriteCount == 1)
+        #expect(writer.statusAndHeaders?.statusCode == 200)
+        #expect(writer.bodyChunks.count == linesBeforeFailure)
+        #expect(!writer.bodyString.contains("Unknown error"))
         #expect(writer.didFinish)
     }
 

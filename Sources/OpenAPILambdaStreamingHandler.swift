@@ -17,6 +17,7 @@ import AWSLambdaRuntime
 import AWSLambdaEvents
 import OpenAPIRuntime
 import HTTPTypes
+import Logging
 import NIOCore
 
 /// Specialization of `StreamingLambdaHandler` which runs an ``OpenAPILambdaStreamingService``.
@@ -33,6 +34,9 @@ import NIOCore
 /// Buffered routes (whose `HTTPBody` yields a single chunk) work transparently — the iteration
 /// produces one `write` followed by `finish`. Streaming routes (whose `HTTPBody` is an open-ended
 /// async sequence) write a chunk per producer iteration.
+///
+/// A response body that throws after step 5 can no longer change the status the client received:
+/// the handler logs the error's type and closes the stream after the chunks already written.
 public struct OpenAPILambdaStreamingHandler<OALS: OpenAPILambdaStreamingService>: StreamingLambdaHandler, Sendable {
 
     private let transport: OpenAPILambdaTransport
@@ -109,12 +113,23 @@ public struct OpenAPILambdaStreamingHandler<OALS: OpenAPILambdaStreamingService>
                 encoder: self.statusEncoder
             )
 
-            if let responseBody {
-                for try await chunk in responseBody {
-                    var buffer = ByteBuffer()
-                    buffer.writeBytes(chunk)
-                    try await responseWriter.write(buffer)
+            // 6. The status and headers have gone out: writing them a second time traps the runtime.
+            // An error from here on is logged, and the stream ends after the chunks already written.
+            do {
+                if let responseBody {
+                    for try await chunk in responseBody {
+                        var buffer = ByteBuffer()
+                        buffer.writeBytes(chunk)
+                        try await responseWriter.write(buffer)
+                    }
                 }
+            }
+            catch {
+                // Log the type only: an error's description can carry data from the request.
+                context.logger.error(
+                    "Response body failed after the status and headers were sent; ending the stream",
+                    metadata: ["error_type": "\(type(of: error))"]
+                )
             }
             try await responseWriter.finish()
 
